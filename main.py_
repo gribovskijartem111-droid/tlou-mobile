@@ -1,0 +1,903 @@
+import pygame, random, sys, json, os, math, array, asyncio
+
+pygame.mixer.pre_init(22050, -16, 1, 512)
+pygame.init()
+W, H = 960, 540
+screen = pygame.display.set_mode((W, H), pygame.SCALED)
+pygame.display.set_caption("The Last of Us Mobile")
+clock = pygame.time.Clock()
+
+f_big = pygame.font.Font(None, int(H * 0.075))
+f_med = pygame.font.Font(None, int(H * 0.048))
+f_sm = pygame.font.Font(None, int(H * 0.036))
+f_xs = pygame.font.Font(None, int(H * 0.028))
+
+WHITE, BLACK, GOLD, GRAY = (255,255,255), (16,18,20), (255,215,0), (130,138,142)
+SKY_T, SKY_B = (48, 62, 66), (112, 132, 128)
+MOSS, MOSS_D = (58, 96, 48), (36, 66, 32)
+ROAD_C, ROAD_D, CURB_C = (46, 48, 52), (32, 34, 38), (95, 98, 102)
+RED, GREEN, ORANGE, CYAN = (220, 48, 55), (70, 195, 95), (245, 145, 35), (60, 210, 240)
+DARK, PANEL_C = (22, 24, 28), (38, 42, 48)
+
+def make_gun_sound(dur, punch_freq, noise_mix, decay, vol=0.32):
+    try:
+        rate = 22050
+        n = int(rate * dur)
+        buf = array.array("h")
+        lp = 0.0
+        for i in range(n):
+            t = i / rate
+            env = math.exp(-decay * t)
+            freq = punch_freq * math.exp(-18.0 * t) + 38.0
+            punch = math.sin(2.0 * math.pi * freq * t)
+            raw_n = random.uniform(-1.0, 1.0)
+            lp = lp * 0.65 + raw_n * 0.35
+            crack = raw_n if t < 0.015 else lp
+            sig = (punch * (1.0 - noise_mix) + crack * noise_mix) * env
+            buf.append(max(-32767, min(32767, int(32767 * vol * sig))))
+        return pygame.mixer.Sound(buffer=buf)
+    except Exception:
+        return None
+
+def make_tone(freqs, dur=0.05, vol=0.22):
+    try:
+        rate = 22050
+        buf = array.array("h")
+        for fq in freqs:
+            n = int(rate * dur)
+            for i in range(n):
+                env = (1.0 - (i / n)) ** 1.5
+                buf.append(int(32767 * vol * env * math.sin(2 * math.pi * fq * i / rate)))
+        return pygame.mixer.Sound(buffer=buf)
+    except Exception:
+        return None
+
+SND = {
+    "pistol":  make_gun_sound(0.14, 260, 0.55, 28, 0.30),
+    "shotgun": make_gun_sound(0.28, 140, 0.80, 14, 0.38),
+    "rifle":   make_gun_sound(0.11, 310, 0.65, 34, 0.25),
+    "sniper":  make_gun_sound(0.32, 190, 0.75, 12, 0.38),
+    "hit":     make_gun_sound(0.06, 120, 0.70, 45, 0.18),
+    "head":    make_tone([980, 1380], 0.045, 0.24),
+    "boom":    make_gun_sound(0.35, 95, 0.85, 10, 0.36),
+    "coin":    make_tone([987, 1318], 0.07, 0.20)
+}
+def play_snd(name):
+    if state.get("sound", 1) and SND.get(name):
+        try: SND[name].play()
+        except Exception: pass
+
+WEAPONS = {
+    "pistol":  {"n": "Пистолет 9мм", "cost": 0,   "cd": 0.28, "dmg": 22, "spd": 850, "cnt": 1, "spr": 0.02, "c": GOLD,   "snd": "pistol",  "pierce": False},
+    "shotgun": {"n": "Дробовик",     "cost": 140, "cd": 0.68, "dmg": 16, "spd": 720, "cnt": 5, "spr": 0.16, "c": ORANGE, "snd": "shotgun", "pierce": False},
+    "rifle":   {"n": "Автомат М4",   "cost": 380, "cd": 0.11, "dmg": 16, "spd": 950, "cnt": 1, "spr": 0.04, "c": CYAN,   "snd": "rifle",   "pierce": False},
+    "sniper":  {"n": "Винтовка",     "cost": 850, "cd": 0.52, "dmg": 70, "spd": 1200,"cnt": 1, "spr": 0.00, "c": GREEN,  "snd": "sniper",  "pierce": True}
+}
+W_ORDER = ["pistol", "shotgun", "rifle", "sniper"]
+SAVE_FILE = "tlou_pampers_v4.json"
+
+state = {
+    "coins": 0, "best_wave": 1, "sound": 1, "hero": "joel",
+    "unlocked": ["pistol"], "cur_w": "pistol",
+    "upg_hp": 0, "upg_dmg": 0, "upg_spd": 0
+}
+
+def load_game():
+    raw = None
+    if sys.platform == "emscripten":
+        try:
+            import platform
+            raw = platform.window.localStorage.getItem("tlou_pampers_save_v4")
+        except Exception: pass
+    if not raw and os.path.exists(SAVE_FILE):
+        try:
+            with open(SAVE_FILE, "r") as f: raw = f.read()
+        except Exception: pass
+    if raw:
+        try: state.update(json.loads(raw))
+        except Exception: pass
+
+def save_game():
+    raw = json.dumps(state)
+    if sys.platform == "emscripten":
+        try:
+            import platform
+            platform.window.localStorage.setItem("tlou_pampers_save_v4", raw)
+        except Exception: pass
+    try:
+        with open(SAVE_FILE, "w") as f: f.write(raw)
+    except Exception: pass
+
+load_game()
+
+def get_max_hp():
+    bonus = 30 if state.get("hero") == "joel" else 0
+    return 100 + bonus + state["upg_hp"] * 25
+
+def get_dmg_mult():
+    return 1.0 + state["upg_dmg"] * 0.22
+
+def get_spd_mult():
+    bonus = 0.20 if state.get("hero") == "ellie" else 0.0
+    return 1.0 + bonus + state["upg_spd"] * 0.10
+
+GROUND_Y = int(H * 0.77)
+BUILDINGS = []
+bx_cur = -40
+while bx_cur < W + 240:
+    bw = random.randint(95, 155)
+    bh = random.randint(150, 275)
+    shade = random.randint(52, 78)
+    wins = []
+    for wy in range(GROUND_Y - bh + 22, GROUND_Y - 35, 32):
+        for wx in range(bx_cur + 14, bx_cur + bw - 22, 26):
+            broken = random.random() < 0.65
+            wins.append((wx - bx_cur, wy, broken))
+    vines = [(random.randint(8, bw - 8), random.randint(35, int(bh * 0.75))) for _ in range(random.randint(3, 6))]
+    BUILDINGS.append({"x": bx_cur, "w": bw, "h": bh, "c": (shade, shade+6, shade+4), "wins": wins, "vines": vines})
+    bx_cur += bw + random.randint(8, 28)
+
+PROPS = [
+    {"type": "car", "x": 290, "c": (115, 58, 42), "rust": (82, 42, 28)},
+    {"type": "dead", "x": 455, "c": (75, 85, 95)},
+    {"type": "pole", "x": 190},
+    {"type": "car", "x": 690, "c": (68, 86, 92), "rust": (95, 55, 35)},
+    {"type": "dead", "x": 830, "c": (92, 78, 65)},
+    {"type": "pole", "x": 580},
+    {"type": "dead", "x": 1060, "c": (70, 80, 72)},
+    {"type": "car", "x": 1240, "c": (125, 115, 75), "rust": (90, 50, 30)}
+]
+def draw_city_bg(s, cam_x, ticks, ox, oy):
+    for y_band in range(0, GROUND_Y, 18):
+        t = y_band / GROUND_Y
+        col = (int(SKY_T[0]*(1-t) + SKY_B[0]*t), int(SKY_T[1]*(1-t) + SKY_B[1]*t), int(SKY_T[2]*(1-t) + SKY_B[2]*t))
+        pygame.draw.rect(s, col, (0, y_band, W, 19))
+
+    for sp_i in range(18):
+        spx = int((sp_i * 73 + ticks * 0.015 - cam_x * 0.2) % W)
+        spy = int(80 + (sp_i * 41 + math.sin(ticks * 0.002 + sp_i) * 20) % (GROUND_Y - 100))
+        pygame.draw.circle(s, (180, 200, 175), (spx, spy), 2)
+
+    span_b = W + 320
+    for b in BUILDINGS:
+        rx = int((b["x"] - cam_x * 0.35) % span_b) - 160 + int(ox)
+        ry = GROUND_Y - b["h"] + int(oy)
+        pygame.draw.rect(s, b["c"], (rx, ry, b["w"], b["h"]))
+        pygame.draw.polygon(s, SKY_B, [(rx, ry), (rx + 18, ry + 14), (rx + 35, ry)])
+        pygame.draw.polygon(s, SKY_B, [(rx + b["w"] - 28, ry), (rx + b["w"] - 12, ry + 18), (rx + b["w"], ry)])
+        pygame.draw.rect(s, (38, 42, 40), (rx, ry, b["w"], b["h"]), 2)
+        for wx_off, wy, broken in b["wins"]:
+            w_rect = pygame.Rect(rx + wx_off, wy + int(oy), 16, 22)
+            pygame.draw.rect(s, (24, 28, 30) if broken else (88, 112, 116), w_rect)
+            if broken:
+                pygame.draw.polygon(s, (125, 148, 150), [(w_rect.left, w_rect.bottom), (w_rect.left+6, w_rect.bottom-8), (w_rect.left+10, w_rect.bottom)])
+            pygame.draw.rect(s, (32, 36, 36), w_rect, 1)
+        for vx_off, v_len in b["vines"]:
+            vx = rx + vx_off
+            for vy_step in range(0, v_len, 8):
+                sway = int(math.sin(ticks * 0.003 + vx + vy_step * 0.1) * 2)
+                pygame.draw.circle(s, MOSS if (vy_step // 8) % 2 == 0 else MOSS_D, (vx + sway, ry + vy_step), 4)
+
+    gy = GROUND_Y + int(oy)
+    pygame.draw.rect(s, MOSS_D, (0, gy - 10, W, 12))
+    pygame.draw.rect(s, CURB_C, (0, gy - 4, W, 8))
+    pygame.draw.rect(s, ROAD_C, (0, gy + 4, W, H - gy))
+    pygame.draw.rect(s, ROAD_D, (0, gy + 46, W, H - gy - 46))
+
+    for lx in range(-80, W + 80, 90):
+        rx_l = int((lx - cam_x) % (W + 160)) - 80 + int(ox)
+        pygame.draw.rect(s, (145, 140, 115), (rx_l, gy + 24, 42, 4))
+        pygame.draw.line(s, ROAD_D, (rx_l + 15, gy + 8), (rx_l + 28, gy + 19), 2)
+
+    span_p = 1450
+    for pr in PROPS:
+        px = int((pr["x"] - cam_x) % span_p) - 180 + int(ox)
+        if pr["type"] == "pole":
+            pygame.draw.rect(s, (55, 58, 62), (px, gy - 145, 7, 145))
+            pygame.draw.line(s, (55, 58, 62), (px - 18, gy - 135), (px + 25, gy - 135), 3)
+            pygame.draw.arc(s, BLACK, (px - 16, gy - 135, 24, 45), 3.14, 5.2, 2)
+            pygame.draw.arc(s, BLACK, (px + 10, gy - 135, 30, 55), 3.8, 6.0, 2)
+        elif pr["type"] == "car":
+            pygame.draw.ellipse(s, (22, 24, 26), (px - 8, gy - 4, 136, 14))
+            pygame.draw.rect(s, pr["c"], (px, gy - 32, 120, 24), border_radius=5)
+            pygame.draw.polygon(s, pr["c"], [(px + 22, gy - 32), (px + 38, gy - 54), (px + 86, gy - 54), (px + 102, gy - 32)])
+            pygame.draw.rect(s, BLACK, (px, gy - 32, 120, 24), 2, border_radius=5)
+            pygame.draw.polygon(s, (28, 34, 38), [(px + 27, gy - 33), (px + 40, gy - 50), (px + 58, gy - 50), (px + 58, gy - 33)])
+            pygame.draw.polygon(s, (28, 34, 38), [(px + 63, gy - 33), (px + 63, gy - 50), (px + 83, gy - 50), (px + 96, gy - 33)])
+            pygame.draw.ellipse(s, pr["rust"], (px + 8, gy - 26, 26, 10))
+            pygame.draw.ellipse(s, MOSS, (px + 42, gy - 56, 30, 6))
+            for wx_c in (px + 24, px + 94):
+                pygame.draw.circle(s, BLACK, (wx_c, gy - 7), 12)
+                pygame.draw.circle(s, GRAY, (wx_c, gy - 7), 5)
+        elif pr["type"] == "dead":
+            pygame.draw.ellipse(s, (22, 24, 26), (px - 5, gy - 2, 58, 9))
+            pygame.draw.ellipse(s, (65, 22, 24), (px + 6, gy - 1, 24, 6))
+            pygame.draw.rect(s, pr["c"], (px + 12, gy - 11, 28, 9), border_radius=4)
+            pygame.draw.line(s, (45, 50, 58), (px + 38, gy - 7), (px + 52, gy - 4), 5)
+            pygame.draw.circle(s, (155, 140, 125), (px + 8, gy - 7), 6)
+            pygame.draw.rect(s, (82, 74, 52), (px - 10, gy - 14, 13, 14), border_radius=3)
+            pygame.draw.rect(s, BLACK, (px - 10, gy - 14, 13, 14), 1, border_radius=3)
+def draw_weapon_model(s, w_key, sh_x, sh_y, ang, recoil):
+    ca, sa = math.cos(ang), math.sin(ang)
+    px_n, py_n = -sa, ca
+    bx = sh_x - ca * recoil
+    by = sh_y - sa * recoil
+
+    def pt(fwd, down):
+        return (int(bx + ca * fwd + px_n * down), int(by + sa * fwd + py_n * down))
+
+    if w_key == "pistol":
+        pygame.draw.polygon(s, (35, 38, 42), [pt(4, 0), pt(11, 0), pt(8, 11), pt(2, 11)])
+        pygame.draw.polygon(s, (85, 92, 100), [pt(3, -4), pt(22, -4), pt(22, 2), pt(3, 2)])
+        pygame.draw.line(s, BLACK, pt(3, -4), pt(22, -4), 2)
+        return pt(24, -1)
+    elif w_key == "shotgun":
+        pygame.draw.polygon(s, (115, 68, 35), [pt(-10, 4), pt(6, -1), pt(6, 4), pt(-8, 10)])
+        pygame.draw.line(s, (55, 60, 66), pt(4, -2), pt(36, -2), 5)
+        pygame.draw.line(s, (40, 44, 48), pt(14, 2), pt(33, 2), 3)
+        pygame.draw.line(s, (130, 78, 40), pt(16, 2), pt(28, 2), 6)
+        return pt(38, -2)
+    elif w_key == "rifle":
+        pygame.draw.polygon(s, (35, 38, 42), [pt(-11, 3), pt(4, -1), pt(4, 4), pt(-9, 9)])
+        pygame.draw.line(s, (48, 52, 58), pt(2, -1), pt(34, -1), 6)
+        pygame.draw.polygon(s, (30, 32, 36), [pt(13, 2), pt(19, 2), pt(22, 13), pt(16, 13)])
+        pygame.draw.rect(s, (25, 28, 32), (pt(11, -6)[0]-4, pt(11, -6)[1]-2, 10, 4))
+        pygame.draw.line(s, (70, 75, 82), pt(34, -1), pt(42, -1), 3)
+        return pt(43, -1)
+    else:
+        pygame.draw.polygon(s, (52, 68, 52), [pt(-12, 3), pt(8, -1), pt(8, 4), pt(-10, 9)])
+        pygame.draw.line(s, (40, 45, 48), pt(6, -1), pt(48, -1), 5)
+        pygame.draw.line(s, BLACK, pt(9, -6), pt(25, -6), 4)
+        pygame.draw.circle(s, CYAN, pt(26, -6), 2)
+        return pt(50, -1)
+
+def draw_joel_figure(s, x, y, step=0, idle_bob=0, scale=1.0):
+    sc = scale
+    pygame.draw.ellipse(s, (22, 24, 26), (x - int(24*sc), y - int(4*sc), int(48*sc), int(12*sc)))
+    pygame.draw.line(s, (42, 60, 86), (x - int(6*sc), y - int(30*sc)), (x - int((7+step)*sc), y - int(4*sc)), max(6, int(9*sc)))
+    pygame.draw.line(s, (52, 74, 104), (x + int(6*sc), y - int(30*sc)), (x + int((7+step)*sc), y - int(4*sc)), max(6, int(9*sc)))
+    pygame.draw.rect(s, (38, 28, 22), (x - int((12+step)*sc), y - int(8*sc), int(14*sc), int(8*sc)), border_radius=2)
+    pygame.draw.rect(s, (38, 28, 22), (x + int((2+step)*sc), y - int(8*sc), int(14*sc), int(8*sc)), border_radius=2)
+
+    ty = y - int(66*sc) + int(idle_bob)
+    pygame.draw.rect(s, (76, 84, 58), (x - int(24*sc), ty + int(2*sc), int(15*sc), int(30*sc)), border_radius=5)
+    pygame.draw.rect(s, BLACK, (x - int(24*sc), ty + int(2*sc), int(15*sc), int(30*sc)), 2, border_radius=5)
+    tw, th_t = int(28*sc), int(38*sc)
+    pygame.draw.rect(s, (64, 88, 68), (x - tw//2, ty, tw, th_t), border_radius=6)
+    pygame.draw.line(s, (45, 64, 48), (x - tw//2 + 2, ty + int(13*sc)), (x + tw//2 - 2, ty + int(13*sc)), 2)
+    pygame.draw.line(s, (45, 64, 48), (x - tw//2 + 2, ty + int(25*sc)), (x + tw//2 - 2, ty + int(25*sc)), 2)
+    pygame.draw.line(s, (45, 64, 48), (x, ty + 2), (x, ty + th_t - 2), 2)
+    pygame.draw.rect(s, BLACK, (x - tw//2, ty, tw, th_t), 2, border_radius=6)
+
+    hy = ty - int(13*sc)
+    hr = int(12*sc)
+    pygame.draw.circle(s, (212, 172, 142), (x + 1, hy), hr)
+    pygame.draw.arc(s, (56, 42, 32), (x - int(9*sc), hy - int(4*sc), int(20*sc), int(17*sc)), 3.1, 6.28, max(4, int(5*sc)))
+    pygame.draw.arc(s, (50, 36, 28), (x - int(11*sc), hy - int(14*sc), int(24*sc), int(17*sc)), 0.0, 3.14, max(4, int(6*sc)))
+    pygame.draw.circle(s, BLACK, (x + int(6*sc), hy - 1), 2)
+
+def draw_ellie_figure(s, x, y, step=0, idle_bob=0, scale=1.0):
+    sc = scale
+    pygame.draw.ellipse(s, (20, 22, 24), (x - int(19*sc), y - int(4*sc), int(38*sc), int(10*sc)))
+    pygame.draw.line(s, (46, 70, 102), (x - int(4*sc), y - int(22*sc)), (x - int((5+step*0.85)*sc), y - int(4*sc)), max(5, int(7*sc)))
+    pygame.draw.line(s, (54, 80, 114), (x + int(4*sc), y - int(22*sc)), (x + int((5+step*0.85)*sc), y - int(4*sc)), max(5, int(7*sc)))
+    pygame.draw.rect(s, (28, 30, 34), (x - int((9+step*0.85)*sc), y - int(7*sc), int(11*sc), int(6*sc)), border_radius=2)
+    pygame.draw.rect(s, WHITE, (x - int((9+step*0.85)*sc), y - int(3*sc), int(11*sc), 2))
+    pygame.draw.rect(s, (28, 30, 34), (x + int((2+step*0.85)*sc), y - int(7*sc), int(11*sc), int(6*sc)), border_radius=2)
+    pygame.draw.rect(s, WHITE, (x + int((2+step*0.85)*sc), y - int(3*sc), int(11*sc), 2))
+
+    ty = y - int(48*sc) + int(idle_bob)
+    pygame.draw.rect(s, (62, 76, 68), (x - int(18*sc), ty + int(2*sc), int(12*sc), int(24*sc)), border_radius=4)
+    pygame.draw.rect(s, BLACK, (x - int(18*sc), ty + int(2*sc), int(12*sc), int(24*sc)), 1, border_radius=4)
+    pygame.draw.circle(s, GOLD, (x - int(12*sc), ty + int(9*sc)), 2)
+    pygame.draw.circle(s, CYAN, (x - int(11*sc), ty + int(16*sc)), 2)
+
+    tw, th_t = int(20*sc), int(28*sc)
+    pygame.draw.rect(s, (182, 52, 56), (x - tw//2, ty, tw, th_t), border_radius=5)
+    pygame.draw.circle(s, (245, 190, 80), (x + 1, ty + int(11*sc)), max(3, int(5*sc)))
+    pygame.draw.line(s, (45, 35, 35), (x + 1, ty + int(16*sc)), (x + 1, ty + int(9*sc)), 2)
+    pygame.draw.rect(s, BLACK, (x - tw//2, ty, tw, th_t), 2, border_radius=5)
+
+    hy = ty - int(10*sc)
+    hr = int(10*sc)
+    pygame.draw.polygon(s, (92, 54, 38), [(x - int(8*sc), hy - int(3*sc)), (x - int(19*sc), hy + int(6*sc)), (x - int(11*sc), hy + int(9*sc))])
+    pygame.draw.circle(s, (222, 184, 158), (x, hy), hr)
+    pygame.draw.arc(s, (92, 54, 38), (x - int(10*sc), hy - int(11*sc), int(20*sc), int(14*sc)), 0.1, 3.1, max(4, int(5*sc)))
+    pygame.draw.circle(s, (55, 115, 75), (x + int(4*sc), hy - 1), 2)
+class Survivor:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.x = 135.0
+        self.y = float(GROUND_Y + 12)
+        self.hp = get_max_hp()
+        self.aim_angle = 0.0
+        self.cd = 0.0
+        self.invuln = 0.0
+        self.recoil = 0.0
+        self.walk_t = 0.0
+
+    def get_shoulder(self):
+        if state.get("hero", "joel") == "ellie":
+            return self.x + 4, self.y - 36
+        return self.x + 6, self.y - 48
+
+    def update(self, dt, move_dir, firing):
+        self.cd = max(0.0, self.cd - dt)
+        self.invuln = max(0.0, self.invuln - dt)
+        self.recoil = max(0.0, self.recoil - dt * 30)
+
+        spd = 195 * get_spd_mult()
+        if move_dir != 0:
+            self.x += move_dir * spd * dt
+            self.x = max(70.0, min(float(W - 240), self.x))
+            self.walk_t += dt * 12
+        else:
+            self.walk_t = 0.0
+
+        if firing and self.cd <= 0:
+            self.shoot()
+
+    def shoot(self):
+        w = WEAPONS[state["cur_w"]]
+        self.cd = w["cd"]
+        self.recoil = 7.0
+        play_snd(w["snd"])
+
+        sh_x, sh_y = self.get_shoulder()
+        gun_x = sh_x + math.cos(self.aim_angle) * 34
+        gun_y = sh_y + math.sin(self.aim_angle) * 34
+
+        particles.append([gun_x, gun_y, 0, 0, w["c"], 0.06, 10])
+        shells.append([sh_x + 10, sh_y, random.uniform(-45, -15), random.uniform(-110, -60), 0.7])
+
+        for _ in range(w["cnt"]):
+            ang = self.aim_angle + random.uniform(-w["spr"], w["spr"])
+            dmg = int(w["dmg"] * get_dmg_mult())
+            bullets.append({
+                "x": gun_x, "y": gun_y, "px": gun_x, "py": gun_y,
+                "vx": math.cos(ang) * w["spd"], "vy": math.sin(ang) * w["spd"],
+                "dmg": dmg, "c": w["c"], "pierce": w["pierce"], "hit_ids": set(), "life": 1.4
+            })
+
+    def draw(self, s, ox, oy):
+        px, py = int(self.x + ox), int(self.y + oy)
+        if self.invuln > 0 and int(self.invuln * 20) % 2 == 0:
+            return
+
+        step = math.sin(self.walk_t) * 11 if self.walk_t > 0 else 0
+        is_ellie = (state.get("hero", "joel") == "ellie")
+
+        if is_ellie:
+            draw_ellie_figure(s, px, py, step=step, scale=1.0)
+        else:
+            draw_joel_figure(s, px, py, step=step, scale=1.0)
+
+        sh_x, sh_y = self.get_shoulder()
+        sh_x, sh_y = int(sh_x + ox), int(sh_y + oy)
+        gx, gy = draw_weapon_model(s, state["cur_w"], sh_x, sh_y, self.aim_angle, self.recoil)
+        lx = gx + int(math.cos(self.aim_angle) * 420)
+        ly = gy + int(math.sin(self.aim_angle) * 420)
+        pygame.draw.line(s, (220, 40, 45), (gx, gy), (lx, ly), 1)
+
+        hx_arm = sh_x + int(math.cos(self.aim_angle) * 15)
+        hy_arm = sh_y + int(math.sin(self.aim_angle) * 15)
+        skin_c = (222, 184, 158) if is_ellie else (212, 172, 142)
+        if is_ellie:
+            pygame.draw.line(s, (140, 145, 150), (sh_x, sh_y), (hx_arm, hy_arm), 5)
+        pygame.draw.circle(s, skin_c, (hx_arm, hy_arm), 4 if is_ellie else 5)
+
+class Zombie:
+    def __init__(self, kind, wave):
+        self.id = random.randint(1, 9999999)
+        self.kind = kind
+        self.x = float(W + random.randint(25, 140))
+        self.y = float(GROUND_Y + random.randint(8, 22))
+        self.walk_t = random.uniform(0, 6.28)
+        self.flash = 0.0
+
+        mult = 1.0 + (wave - 1) * 0.16
+        if kind == "runner":
+            self.h, self.w, self.hp, self.spd, self.dmg, self.c, self.val = 66, 22, int(28*mult), 148, 12, (165, 115, 95), 10
+        elif kind == "clicker":
+            self.h, self.w, self.hp, self.spd, self.dmg, self.c, self.val = 76, 26, int(78*mult), 78, 20, (145, 78, 65), 22
+        elif kind == "bloater":
+            self.h, self.w, self.hp, self.spd, self.dmg, self.c, self.val = 98, 42, int(280*mult), 48, 34, (88, 116, 68), 95
+        else:
+            self.h, self.w, self.hp, self.spd, self.dmg, self.c, self.val = 72, 24, int(42*mult), 85, 15, (112, 138, 108), 14
+        self.max_hp = self.hp
+
+    def update(self, dt, pl):
+        self.flash = max(0.0, self.flash - dt)
+        self.walk_t += dt * (self.spd * 0.11)
+        if self.x > pl.x + 26:
+            self.x -= self.spd * dt
+
+    def draw(self, s, ox, oy):
+        zx, zy = int(self.x + ox), int(self.y + oy)
+        pygame.draw.ellipse(s, (22, 24, 26), (zx - self.w, zy - 4, self.w * 2, 11))
+
+        col = WHITE if self.flash > 0 else self.c
+        step = math.sin(self.walk_t) * 9
+        leg_h = int(self.h * 0.36)
+        body_h = int(self.h * 0.44)
+        head_r = 15 if self.kind == "bloater" else 10
+
+        pygame.draw.line(s, (42, 46, 52), (zx - 4, zy - leg_h), (zx - 5 - int(step), zy - 2), 9 if self.kind=="bloater" else 7)
+        pygame.draw.line(s, (52, 56, 62), (zx + 4, zy - leg_h), (zx + 5 + int(step), zy - 2), 9 if self.kind=="bloater" else 7)
+
+        body_top = zy - leg_h - body_h
+        pygame.draw.rect(s, col, (zx - self.w // 2, body_top, self.w, body_h), border_radius=7 if self.kind=="bloater" else 5)
+        pygame.draw.rect(s, BLACK, (zx - self.w // 2, body_top, self.w, body_h), 2, border_radius=5)
+
+        if self.kind == "bloater":
+            for px_b, py_b in [(-8, 10), (7, 16), (-5, 26), (9, 30)]:
+                pygame.draw.circle(s, (150, 165, 110), (zx + px_b, body_top + py_b), 7)
+                pygame.draw.circle(s, (65, 85, 48), (zx + px_b, body_top + py_b), 7, 1)
+
+        arm_y = body_top + 10
+        pygame.draw.line(s, col, (zx, arm_y), (zx - (28 if self.kind=="bloater" else 22), arm_y + int(math.sin(self.walk_t) * 4)), 8 if self.kind=="bloater" else 6)
+
+        head_y = body_top - head_r + 2
+        pygame.draw.circle(s, col, (zx - 2, head_y), head_r)
+        pygame.draw.circle(s, BLACK, (zx - 2, head_y), head_r, 2)
+        if self.kind in ("clicker", "bloater"):
+            pygame.draw.circle(s, (195, 130, 95), (zx - 7, head_y - 6), 6)
+            pygame.draw.circle(s, (175, 110, 80), (zx + 3, head_y - 5), 5)
+            pygame.draw.circle(s, (220, 165, 120), (zx - 9, head_y + 1), 4)
+        else:
+            pygame.draw.circle(s, RED, (zx - 7, head_y - 2), 2)
+
+        if self.hp < self.max_hp:
+            bw = self.w + 12
+            pygame.draw.rect(s, DARK, (zx - bw // 2, head_y - head_r - 10, bw, 5))
+            pygame.draw.rect(s, RED, (zx - bw // 2, head_y - head_r - 10, int(bw * (self.hp / self.max_hp)), 5))
+player = Survivor()
+bullets, zombies, particles, shells, drops, float_txts = [], [], [], [], [], []
+wave, to_spawn, spawn_t, shake, cam_x = 1, 5, 0.5, 0.0, 0.0
+game_mode = "menu"  # "menu", "select", "play", "shop", "dead"
+prev_mode = "menu"
+touches = {}
+ui_lock = 0.0
+
+btn_left      = pygame.Rect(30, H - 105, 85, 75)
+btn_right     = pygame.Rect(130, H - 105, 85, 75)
+aim_pad       = pygame.Rect(W - 145, H - 235, 115, 205)
+btn_shop      = pygame.Rect(W - 155, 12, 130, 42)
+btn_snd       = pygame.Rect(W - 245, 12, 80, 42)
+btn_menu_hud  = pygame.Rect(W - 335, 12, 80, 42)
+
+btn_play_menu = pygame.Rect(W // 2 - 145, int(H * 0.43), 290, 68)
+btn_shop_menu = pygame.Rect(W // 2 - 145, int(H * 0.59), 290, 56)
+card_joel     = pygame.Rect(int(W * 0.14), int(H * 0.20), int(W * 0.31), int(H * 0.68))
+card_ellie    = pygame.Rect(int(W * 0.55), int(H * 0.20), int(W * 0.31), int(H * 0.68))
+btn_shop_back = pygame.Rect(W // 2 - 140, H - 68, 280, 50)
+
+def start_wave(w_num):
+    global wave, to_spawn, spawn_t
+    wave = w_num
+    to_spawn = 4 + w_num * 2
+    spawn_t = 0.5
+    if w_num % 5 == 0:
+        zombies.append(Zombie("bloater", w_num))
+
+def add_txt(x, y, val, col=WHITE):
+    float_txts.append([x + random.uniform(-8, 8), y - 10, str(val), col, 0.75])
+
+def handle_ui_click(p):
+    global game_mode, prev_mode, ui_lock
+    if ui_lock > 0:
+        return
+    ui_lock = 0.25
+
+    if btn_snd.collidepoint(p):
+        state["sound"] = 0 if state.get("sound", 1) else 1
+        play_snd("coin"); save_game()
+        return
+
+    if game_mode == "menu":
+        if btn_play_menu.collidepoint(p):
+            play_snd("coin")
+            game_mode = "select"
+        elif btn_shop_menu.collidepoint(p):
+            prev_mode = "menu"
+            game_mode = "shop"
+
+    elif game_mode == "select":
+        if btn_menu_hud.collidepoint(p):
+            game_mode = "menu"
+        elif card_joel.collidepoint(p):
+            state["hero"] = "joel"
+            save_game(); play_snd("coin")
+            player.reset(); bullets.clear(); zombies.clear(); drops.clear()
+            start_wave(1); game_mode = "play"
+        elif card_ellie.collidepoint(p):
+            state["hero"] = "ellie"
+            save_game(); play_snd("coin")
+            player.reset(); bullets.clear(); zombies.clear(); drops.clear()
+            start_wave(1); game_mode = "play"
+
+    elif game_mode == "dead":
+        game_mode = "select"
+
+    elif game_mode == "shop":
+        if btn_shop.collidepoint(p) or btn_shop_back.collidepoint(p) or btn_menu_hud.collidepoint(p):
+            game_mode = prev_mode
+            play_snd("coin")
+        else:
+            for idx, wk in enumerate(W_ORDER):
+                r = pygame.Rect(65 + idx * 212, 115, 195, 160)
+                if r.collidepoint(p):
+                    w = WEAPONS[wk]
+                    if wk in state["unlocked"]:
+                        state["cur_w"] = wk; play_snd("coin"); save_game()
+                    elif state["coins"] >= w["cost"]:
+                        state["coins"] -= w["cost"]
+                        state["unlocked"].append(wk)
+                        state["cur_w"] = wk; play_snd("coin"); save_game()
+            upgs = [("upg_hp", 80), ("upg_dmg", 100), ("upg_spd", 90)]
+            for idx, (uk, base_c) in enumerate(upgs):
+                r = pygame.Rect(65 + idx * 285, 305, 265, 115)
+                cost = base_c * (state[uk] + 1)
+                if r.collidepoint(p) and state["coins"] >= cost and state[uk] < 10:
+                    state["coins"] -= cost; state[uk] += 1
+                    player.hp = get_max_hp()
+                    play_snd("coin"); save_game()
+
+    elif game_mode == "play":
+        if btn_shop.collidepoint(p):
+            prev_mode = "play"
+            game_mode = "shop"
+        elif btn_menu_hud.collidepoint(p):
+            save_game()
+            game_mode = "menu"
+async def main():
+    global wave, to_spawn, spawn_t, shake, cam_x, game_mode, ui_lock
+    run = True
+    while run:
+        dt = clock.tick(30) / 1000.0
+        ui_lock = max(0.0, ui_lock - dt)
+        shake = max(0.0, shake - dt * 25)
+        ox = random.uniform(-shake, shake) if shake > 0 else 0
+        oy = random.uniform(-shake, shake) if shake > 0 else 0
+
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                save_game(); run = False
+            elif e.type == pygame.KEYDOWN:
+                if e.key == pygame.K_ESCAPE:
+                    if game_mode == "shop": game_mode = prev_mode
+                    elif game_mode in ("play", "select"): game_mode = "menu"
+            elif e.type == pygame.FINGERDOWN:
+                pos = (int(e.x * W), int(e.y * H))
+                touches[e.finger_id] = pos
+                handle_ui_click(pos)
+            elif e.type == pygame.FINGERMOTION:
+                touches[e.finger_id] = (int(e.x * W), int(e.y * H))
+            elif e.type == pygame.FINGERUP:
+                touches.pop(e.finger_id, None)
+            elif e.type == pygame.MOUSEBUTTONDOWN:
+                if not touches:
+                    pos = e.pos
+                    touches["mouse"] = pos
+                    handle_ui_click(pos)
+            elif e.type == pygame.MOUSEBUTTONUP:
+                touches.pop("mouse", None)
+
+        if game_mode == "play":
+            active_pts = list(touches.values())
+            if pygame.mouse.get_pressed()[0] and "mouse" not in touches and not touches:
+                active_pts.append(pygame.mouse.get_pos())
+
+            keys = pygame.key.get_pressed()
+            move_dir = 0
+            if keys[pygame.K_a] or keys[pygame.K_LEFT] or any(btn_left.collidepoint(pt) for pt in active_pts):
+                move_dir = -1
+            elif keys[pygame.K_d] or keys[pygame.K_RIGHT] or any(btn_right.collidepoint(pt) for pt in active_pts):
+                move_dir = 1
+
+            cam_x += move_dir * 130 * dt
+
+            if keys[pygame.K_w] or keys[pygame.K_UP]:
+                player.aim_angle = max(-0.62, player.aim_angle - 1.5 * dt)
+            if keys[pygame.K_s] or keys[pygame.K_DOWN]:
+                player.aim_angle = min(0.45, player.aim_angle + 1.5 * dt)
+
+            firing = keys[pygame.K_SPACE] or keys[pygame.K_RETURN]
+            for pt in active_pts:
+                if aim_pad.collidepoint(pt):
+                    firing = True
+                    rel_y = (pt[1] - aim_pad.centery) / (aim_pad.h * 0.45)
+                    rel_y = max(-1.0, min(1.0, rel_y))
+                    player.aim_angle = rel_y * 0.55
+
+            player.update(dt, move_dir, firing)
+
+            if to_spawn > 0:
+                spawn_t -= dt
+                if spawn_t <= 0:
+                    to_spawn -= 1
+                    spawn_t = max(0.45, 1.4 - wave * 0.05)
+                    pool = ["walker", "walker", "runner"]
+                    if wave >= 2: pool.append("clicker")
+                    if wave >= 3 and random.random() < 0.14: pool.append("bloater")
+                    zombies.append(Zombie(random.choice(pool), wave))
+            elif len(zombies) == 0:
+                if wave + 1 > state["best_wave"]:
+                    state["best_wave"] = wave + 1
+                save_game()
+                start_wave(wave + 1)
+
+            for b in bullets[:]:
+                b["px"], b["py"] = b["x"], b["y"]
+                b["x"] += b["vx"] * dt
+                b["y"] += b["vy"] * dt
+                b["life"] -= dt
+                if b["x"] > W + 40 or b["y"] > GROUND_Y + 25 or b["life"] <= 0:
+                    bullets.remove(b); continue
+                hit = False
+                for z in zombies[:]:
+                    if z.id not in b["hit_ids"]:
+                        head_y = z.y - z.h + 10
+                        is_head, is_body = False, False
+                        for step_i in range(4):
+                            frac = step_i / 3.0
+                            cx = b["px"] + (b["x"] - b["px"]) * frac
+                            cy = b["py"] + (b["y"] - b["py"]) * frac
+                            if math.hypot(cx - z.x, cy - head_y) < (20 if z.kind=="bloater" else 17):
+                                is_head = True; break
+                            if abs(cx - z.x) < (z.w * 0.72) and (z.y - z.h) <= cy <= z.y:
+                                is_body = True
+                        if is_head or is_body:
+                            dmg = b["dmg"] * 2 if is_head else b["dmg"]
+                            z.hp -= dmg
+                            z.flash = 0.08
+                            b["hit_ids"].add(z.id)
+                            if is_head:
+                                play_snd("head")
+                                add_txt(z.x, head_y - 10, f"КРИТ -{dmg}!", GOLD)
+                            else:
+                                play_snd("hit")
+                                add_txt(z.x, z.y - z.h // 2, f"-{dmg}", WHITE)
+                            for _ in range(6):
+                                particles.append([b["x"], b["y"], random.uniform(-90, 60), random.uniform(-90, 40), RED, 0.35, 4])
+                            if z.hp <= 0:
+                                zombies.remove(z)
+                                play_snd("boom")
+                                shake = 8.0 if z.kind == "bloater" else 3.0
+                                drops.append({"wx": z.x + cam_x, "y": float(GROUND_Y + 6), "t": "hp" if random.random() < 0.2 else "coin", "val": z.val})
+                            if not b["pierce"]:
+                                hit = True; break
+                if hit and b in bullets:
+                    bullets.remove(b)
+
+            for z in zombies:
+                z.update(dt, player)
+                if abs(z.x - player.x) < 34 and player.invuln <= 0:
+                    player.hp -= z.dmg
+                    player.invuln = 0.85
+                    shake = 7.0
+                    play_snd("boom")
+                    add_txt(player.x, player.y - 60, f"-{z.dmg} HP", RED)
+                    if player.hp <= 0:
+                        player.hp = 0
+                        save_game()
+                        game_mode = "dead"
+
+            for dr in drops[:]:
+                screen_dx = dr["wx"] - cam_x
+                if abs(screen_dx - player.x) < 42:
+                    if dr["t"] == "coin":
+                        val = dr.get("val", 12)
+                        state["coins"] += val
+                        save_game()
+                        add_txt(player.x, player.y - 75, f"+${val}", GOLD)
+                    else:
+                        player.hp = min(get_max_hp(), player.hp + 25)
+                        add_txt(player.x, player.y - 75, "+25 HP", GREEN)
+                    play_snd("coin")
+                    drops.remove(dr)
+
+        for pt in particles[:]:
+            pt[0] += pt[2]*dt; pt[1] += pt[3]*dt; pt[3] += 260*dt; pt[5] -= dt
+            if pt[5] <= 0: particles.remove(pt)
+        for sh in shells[:]:
+            sh[0] += sh[2]*dt; sh[1] += sh[3]*dt; sh[3] += 320*dt; sh[4] -= dt
+            if sh[4] <= 0: shells.remove(sh)
+        for ft in float_txts[:]:
+            ft[1] -= 32*dt; ft[4] -= dt
+            if ft[4] <= 0: float_txts.remove(ft)
+        ticks = pygame.time.get_ticks()
+
+        if game_mode == "menu":
+            draw_city_bg(screen, 0, ticks, 0, 0)
+            shade = pygame.Surface((W, H), pygame.SRCALPHA)
+            shade.fill((12, 16, 18, 130))
+            screen.blit(shade, (0, 0))
+
+            t_main = f_big.render("THE LAST OF US", True, WHITE)
+            t_sub = f_med.render("MOBILE", True, GOLD)
+            t_save = f_sm.render(f"Рекорд: Волна {state['best_wave']}   |   Баланс: ${state['coins']}", True, CYAN)
+            screen.blit(t_main, t_main.get_rect(center=(W // 2, int(H * 0.21))))
+            screen.blit(t_sub, t_sub.get_rect(center=(W // 2, int(H * 0.29))))
+            screen.blit(t_save, t_save.get_rect(center=(W // 2, int(H * 0.36))))
+
+            pygame.draw.rect(screen, GREEN, btn_play_menu, border_radius=14)
+            pygame.draw.rect(screen, WHITE, btn_play_menu, 3, border_radius=14)
+            tp = f_med.render("ИГРАТЬ", True, BLACK)
+            screen.blit(tp, tp.get_rect(center=btn_play_menu.center))
+
+            pygame.draw.rect(screen, ORANGE, btn_shop_menu, border_radius=12)
+            pygame.draw.rect(screen, WHITE, btn_shop_menu, 2, border_radius=12)
+            ts = f_sm.render("АРСЕНАЛ И ПРОКАЧКА", True, BLACK)
+            screen.blit(ts, ts.get_rect(center=btn_shop_menu.center))
+
+            pygame.draw.rect(screen, PANEL_C, btn_snd, border_radius=8)
+            screen.blit(f_xs.render("ЗВУК" if state.get("sound", 1) else "ТИХО", True, WHITE), btn_snd.move(16, 12))
+
+            dev_bg = pygame.Rect(W // 2 - 190, H - 55, 380, 38)
+            pygame.draw.rect(screen, (20, 24, 28), dev_bg, border_radius=10)
+            pygame.draw.rect(screen, GOLD, dev_bg, 2, border_radius=10)
+            t_dev = f_sm.render("Разработчик: PAMPERS", True, GOLD)
+            screen.blit(t_dev, t_dev.get_rect(center=dev_bg.center))
+
+        elif game_mode == "select":
+            draw_city_bg(screen, 0, ticks, 0, 0)
+            shade = pygame.Surface((W, H), pygame.SRCALPHA)
+            shade.fill((10, 14, 18, 175))
+            screen.blit(shade, (0, 0))
+
+            t_sel = f_big.render("ВЫБЕРИТЕ ПЕРСОНАЖА", True, WHITE)
+            screen.blit(t_sel, t_sel.get_rect(center=(W // 2, int(H * 0.11))))
+
+            pygame.draw.rect(screen, PANEL_C, btn_menu_hud, border_radius=8)
+            screen.blit(f_xs.render("МЕНЮ", True, WHITE), btn_menu_hud.move(14, 12))
+
+            breathe = math.sin(ticks * 0.004) * 2
+            floor_card_y = card_joel.bottom - 82
+
+            pygame.draw.rect(screen, PANEL_C, card_joel, border_radius=16)
+            pygame.draw.rect(screen, GOLD, card_joel, 3, border_radius=16)
+            draw_joel_figure(screen, card_joel.centerx, floor_card_y, step=0, idle_bob=breathe, scale=1.65)
+            tj1 = f_med.render("ДЖОЭЛ", True, GOLD)
+            tj2 = f_xs.render("Бонус: +30 HP (Танк)", True, WHITE)
+            screen.blit(tj1, tj1.get_rect(center=(card_joel.centerx, card_joel.bottom - 48)))
+            screen.blit(tj2, tj2.get_rect(center=(card_joel.centerx, card_joel.bottom - 20)))
+
+            pygame.draw.rect(screen, PANEL_C, card_ellie, border_radius=16)
+            pygame.draw.rect(screen, CYAN, card_ellie, 3, border_radius=16)
+            draw_ellie_figure(screen, card_ellie.centerx, floor_card_y, step=0, idle_bob=-breathe, scale=1.65)
+            te1 = f_med.render("ЭЛЛИ", True, CYAN)
+            te2 = f_xs.render("Часть I • Бонус: +20% Скорость", True, WHITE)
+            screen.blit(te1, te1.get_rect(center=(card_ellie.centerx, card_ellie.bottom - 48)))
+            screen.blit(te2, te2.get_rect(center=(card_ellie.centerx, card_ellie.bottom - 20)))
+
+        elif game_mode in ("play", "dead"):
+            draw_city_bg(screen, cam_x, ticks, ox, oy)
+
+            for sh in shells:
+                pygame.draw.rect(screen, GOLD, (int(sh[0]+ox), int(sh[1]+oy), 4, 2))
+
+            for dr in drops:
+                dx, dy = int(dr["wx"] - cam_x + ox), int(dr["y"] + oy)
+                if dr["t"] == "coin":
+                    pygame.draw.circle(screen, GOLD, (dx, dy), 7)
+                    pygame.draw.circle(screen, ORANGE, (dx, dy), 7, 2)
+                else:
+                    pygame.draw.rect(screen, WHITE, (dx-9, dy-9, 18, 18), border_radius=3)
+                    pygame.draw.rect(screen, GREEN, (dx-2, dy-7, 4, 14))
+                    pygame.draw.rect(screen, GREEN, (dx-7, dy-2, 14, 4))
+
+            for z in zombies: z.draw(screen, ox, oy)
+            player.draw(screen, ox, oy)
+
+            for b in bullets:
+                pygame.draw.circle(screen, b["c"], (int(b["x"]+ox), int(b["y"]+oy)), 5 if b["pierce"] else 4)
+
+            for pt in particles:
+                pygame.draw.circle(screen, pt[4], (int(pt[0]+ox), int(pt[1]+oy)), int(pt[6]))
+            for ft in float_txts:
+                t = f_xs.render(ft[2], True, ft[3])
+                screen.blit(t, t.get_rect(center=(int(ft[0]+ox), int(ft[1]+oy))))
+            pygame.draw.rect(screen, DARK, (0, 0, W, 60))
+            hp_r = pygame.Rect(20, 14, 210, 32)
+            pygame.draw.rect(screen, PANEL_C, hp_r, border_radius=8)
+            hp_w = int(hp_r.w * (player.hp / get_max_hp()))
+            if hp_w > 0:
+                pygame.draw.rect(screen, GREEN if player.hp > 35 else RED, (hp_r.x, hp_r.y, hp_w, hp_r.h), border_radius=8)
+            pygame.draw.rect(screen, WHITE, hp_r, 2, border_radius=8)
+            screen.blit(f_sm.render(f"HP: {player.hp}/{get_max_hp()}", True, WHITE), (hp_r.x + 12, hp_r.y + 4))
+
+            screen.blit(f_med.render(f"ВОЛНА {wave}", True, CYAN), (255, 14))
+            screen.blit(f_med.render(f"${state['coins']}", True, GOLD), (435, 14))
+
+            pygame.draw.rect(screen, PANEL_C, btn_menu_hud, border_radius=8)
+            screen.blit(f_xs.render("МЕНЮ", True, WHITE), btn_menu_hud.move(14, 12))
+
+            pygame.draw.rect(screen, PANEL_C, btn_snd, border_radius=8)
+            screen.blit(f_xs.render("ЗВУК" if state.get("sound", 1) else "ТИХО", True, WHITE), btn_snd.move(16, 12))
+
+            pygame.draw.rect(screen, ORANGE, btn_shop, border_radius=8)
+            screen.blit(f_sm.render("АРСЕНАЛ", True, BLACK), btn_shop.move(14, 9))
+
+            if game_mode == "play":
+                for r_btn, lbl in [(btn_left, "<"), (btn_right, ">")]:
+                    pygame.draw.rect(screen, (45, 50, 58), r_btn, border_radius=12)
+                    pygame.draw.rect(screen, WHITE, r_btn, 2, border_radius=12)
+                    tb = f_big.render(lbl, True, WHITE)
+                    screen.blit(tb, tb.get_rect(center=r_btn.center))
+
+                pygame.draw.rect(screen, (38, 42, 48), aim_pad, border_radius=18)
+                pygame.draw.rect(screen, RED, aim_pad, 3, border_radius=18)
+                pygame.draw.line(screen, GRAY, (aim_pad.centerx, aim_pad.top + 25), (aim_pad.centerx, aim_pad.bottom - 25), 4)
+                knob_y = aim_pad.centery + int((player.aim_angle / 0.55) * (aim_pad.h * 0.36))
+                pygame.draw.circle(screen, RED, (aim_pad.centerx, knob_y), 32)
+                pygame.draw.circle(screen, WHITE, (aim_pad.centerx, knob_y), 32, 2)
+                tf = f_xs.render("ОГОНЬ", True, WHITE)
+                screen.blit(tf, tf.get_rect(center=(aim_pad.centerx, knob_y)))
+                screen.blit(f_xs.render("ВВЕРХ / ВНИЗ", True, GOLD), (aim_pad.x - 6, aim_pad.top - 22))
+
+            if game_mode == "dead":
+                overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+                overlay.fill((110, 15, 20, 205))
+                screen.blit(overlay, (0, 0))
+                t1 = f_big.render("ВЫ ПОГИБЛИ!", True, WHITE)
+                t2 = f_med.render(f"Достигнута волна: {wave} (Рекорд: {state['best_wave']})", True, GOLD)
+                t3 = f_sm.render("Нажмите на экран, чтобы выбрать героя заново", True, CYAN)
+                screen.blit(t1, t1.get_rect(center=(W//2, H//2 - 50)))
+                screen.blit(t2, t2.get_rect(center=(W//2, H//2 + 10)))
+                screen.blit(t3, t3.get_rect(center=(W//2, H//2 + 65)))
+
+        if game_mode == "shop":
+            overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+            overlay.fill((10, 12, 16, 238))
+            screen.blit(overlay, (0, 0))
+            screen.blit(f_big.render("АРСЕНАЛ ВЫЖИВШЕГО", True, GOLD), (W//2 - 245, 45))
+            screen.blit(f_med.render(f"${state['coins']}", True, GOLD), (35, 20))
+
+            pygame.draw.rect(screen, PANEL_C, btn_snd, border_radius=8)
+            screen.blit(f_xs.render("ЗВУК" if state.get("sound", 1) else "ТИХО", True, WHITE), btn_snd.move(16, 12))
+
+            pygame.draw.rect(screen, RED, btn_shop, border_radius=8)
+            screen.blit(f_sm.render("НАЗАД", True, WHITE), btn_shop.move(26, 9))
+
+            for idx, wk in enumerate(W_ORDER):
+                w = WEAPONS[wk]
+                r = pygame.Rect(65 + idx * 212, 115, 195, 160)
+                owned = wk in state["unlocked"]
+                cur = (state["cur_w"] == wk)
+                pygame.draw.rect(screen, PANEL_C, r, border_radius=12)
+                pygame.draw.rect(screen, GOLD if cur else (CYAN if owned else GRAY), r, 3, border_radius=12)
+                screen.blit(f_sm.render(w["n"], True, w["c"]), (r.x + 15, r.y + 15))
+                screen.blit(f_xs.render(f"Урон: {w['dmg']} x{w['cnt']}", True, WHITE), (r.x + 15, r.y + 52))
+                st_txt = "ВЫБРАНО" if cur else ("ВЗЯТЬ" if owned else f"КУПИТЬ ${w['cost']}")
+                st_c = GOLD if cur else (GREEN if owned or state["coins"] >= w["cost"] else GRAY)
+                pygame.draw.rect(screen, st_c, (r.x + 15, r.bottom - 42, r.w - 30, 30), border_radius=6)
+                t_b = f_xs.render(st_txt, True, BLACK)
+                screen.blit(t_b, t_b.get_rect(center=(r.centerx, r.bottom - 27)))
+
+            upgs = [("upg_hp", "Здоровье (+25 HP)", 80), ("upg_dmg", "Урон (+22%)", 100), ("upg_spd", "Скорость (+10%)", 90)]
+            for idx, (uk, title, base_c) in enumerate(upgs):
+                r = pygame.Rect(65 + idx * 285, 305, 265, 115)
+                lvl = state[uk]
+                cost = base_c * (lvl + 1)
+                pygame.draw.rect(screen, PANEL_C, r, border_radius=12)
+                pygame.draw.rect(screen, CYAN, r, 2, border_radius=12)
+                screen.blit(f_sm.render(title, True, WHITE), (r.x + 15, r.y + 15))
+                screen.blit(f_xs.render(f"Уровень: {lvl}/10", True, GOLD), (r.x + 15, r.y + 46))
+                b_txt = "МАКС" if lvl >= 10 else f"УЛУЧШИТЬ ${cost}"
+                b_c = GOLD if lvl >= 10 else (GREEN if state["coins"] >= cost else GRAY)
+                pygame.draw.rect(screen, b_c, (r.x + 15, r.bottom - 36, r.w - 30, 26), border_radius=6)
+                t_u = f_xs.render(b_txt, True, BLACK)
+                screen.blit(t_u, t_u.get_rect(center=(r.centerx, r.bottom - 23)))
+
+            pygame.draw.rect(screen, RED, btn_shop_back, border_radius=12)
+            pygame.draw.rect(screen, WHITE, btn_shop_back, 2, border_radius=12)
+            tb_s = f_med.render("ВЫЙТИ ИЗ АРСЕНАЛА", True, WHITE)
+            screen.blit(tb_s, tb_s.get_rect(center=btn_shop_back.center))
+
+        pygame.display.flip()
+        await asyncio.sleep(0)
+
+asyncio.run(main())
